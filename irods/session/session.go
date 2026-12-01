@@ -514,6 +514,28 @@ func (sess *IRODSSession) AcquireConnectionsMulti(number int, allowShared bool) 
 		connections = append(connections, conn)
 	}
 
+	// Every connection is in use. Like AcquireConnection, wait for one to come back when the
+	// session is configured to, so that the caller runs in one task rather than failing while
+	// the others are busy. Waiting for one only, never for the whole number, cannot deadlock
+	// against other callers each holding a part of the pool.
+	if len(connections) == 0 && poolFull && requestedNum > 0 && sess.config.WaitConnection && !allowShared {
+		// ReturnConnection needs the session mutex to give a connection back and wake the waiter
+		sess.mutex.Unlock()
+		conn, _, err := sess.connectionPool.Get(false, true, true)
+		sess.mutex.Lock()
+		if err != nil {
+			sess.mutex.Unlock()
+			return nil, errors.Wrapf(err, "failed to wait for a connection to be available")
+		}
+
+		if shares, ok := sess.sharedConnections[conn]; ok {
+			sess.sharedConnections[conn] = shares + 1
+		} else {
+			sess.sharedConnections[conn] = 1
+		}
+		connections = append(connections, conn)
+	}
+
 	connector := sess.connectionConnector
 	if connector == nil {
 		connector = func(conn *connection.IRODSConnection) error { return conn.Connect() }

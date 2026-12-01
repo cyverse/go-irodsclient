@@ -180,3 +180,85 @@ func TestReturnConnectionsMultiUsesSessionMutex(t *testing.T) {
 		t.Fatal("ReturnConnectionsMulti did not finish after the session mutex was released")
 	}
 }
+
+// newFullPoolSession returns a session over a pool of one connection, already handed out, whose
+// connections connect without a server.
+func newFullPoolSession(t *testing.T, waitConnection bool) (*IRODSSession, *connection.IRODSConnection) {
+	t.Helper()
+
+	account, err := types.CreateIRODSAccount("localhost", 1247, "user", "zone", types.AuthSchemeNative, "password", "")
+	if err != nil {
+		t.Fatalf("failed to create test account: %v", err)
+	}
+	pool, err := NewConnectionPool(account, &ConnectionPoolConfig{InitialCap: 0, MaxCap: 1})
+	if err != nil {
+		t.Fatalf("failed to create test pool: %v", err)
+	}
+	t.Cleanup(pool.Release)
+
+	sess := &IRODSSession{
+		config:              &IRODSSessionConfig{WaitConnection: waitConnection},
+		connectionPool:      pool,
+		sharedConnections:   map[*connection.IRODSConnection]int{},
+		logger:              log.New().WithField("test", t.Name()),
+		connectionConnector: func(*connection.IRODSConnection) error { return nil },
+	}
+
+	held, err := sess.AcquireConnectionsMulti(1, false)
+	if err != nil || len(held) != 1 {
+		t.Fatalf("failed to take the only connection: %d connections, %v", len(held), err)
+	}
+	return sess, held[0]
+}
+
+// With every connection in use, AcquireConnectionsMulti used to fail at once with no connection
+// even when the session was configured to wait, failing parallel transfers while the pool was busy.
+func TestAcquireConnectionsMultiWaitsForOneWhenPoolIsFull(t *testing.T) {
+	sess, held := newFullPoolSession(t, true)
+
+	type result struct {
+		conns []*connection.IRODSConnection
+		err   error
+	}
+	acquired := make(chan result, 1)
+	go func() {
+		conns, err := sess.AcquireConnectionsMulti(4, false)
+		acquired <- result{conns, err}
+	}()
+
+	select {
+	case r := <-acquired:
+		t.Fatalf("AcquireConnectionsMulti returned %d connections while the pool was full: %v", len(r.conns), r.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if err := sess.ReturnConnection(held); err != nil {
+		t.Fatalf("failed to return the held connection: %v", err)
+	}
+
+	select {
+	case r := <-acquired:
+		if len(r.conns) != 1 {
+			t.Fatalf("AcquireConnectionsMulti returned %d connections after one came back, want 1: %v", len(r.conns), r.err)
+		}
+		if err := sess.ReturnConnectionsMulti(r.conns); err != nil {
+			t.Fatalf("failed to return the acquired connection: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("AcquireConnectionsMulti did not return after a connection came back")
+	}
+}
+
+func TestAcquireConnectionsMultiDoesNotWaitUnlessConfigured(t *testing.T) {
+	sess, held := newFullPoolSession(t, false)
+	defer func() { _ = sess.ReturnConnection(held) }()
+
+	var conns []*connection.IRODSConnection
+	var err error
+	if !acquireOrTimeout(t, func() { conns, err = sess.AcquireConnectionsMulti(4, false) }) {
+		t.Fatal("AcquireConnectionsMulti waited for a connection without WaitConnection")
+	}
+	if len(conns) != 0 || !types.IsConnectionPoolFullError(err) {
+		t.Fatalf("AcquireConnectionsMulti = %d connections, %v; want none and a pool-full error", len(conns), err)
+	}
+}
