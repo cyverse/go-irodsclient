@@ -1,6 +1,7 @@
 package testcases
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"sync"
@@ -43,6 +44,7 @@ func highlevelFileTransferTest(t *testing.T, test *Test) {
 	t.Run("UploadAndDownloadOverwrite", testUploadAndDownloadOverwrite)
 	t.Run("UploadAndDownloadParallel", testUploadAndDownloadParallel)
 	t.Run("UploadAndDownloadParallelOverwrite", testUploadAndDownloadParallelOverwrite)
+	t.Run("UploadAndDownloadParallelSmallFiles", testUploadAndDownloadParallelSmallFiles)
 	t.Run("UploadAndDownloadRedirectToResource", testUploadAndDownloadRedirectToResource)
 	t.Run("UploadAndDownloadRedirectToResourceOverwrite", testUploadAndDownloadRedirectToResourceOverwrite)
 	t.Run("UploadAndDownload1000sRedirectToResource", testUploadAndDownload1000sRedirectToResource)
@@ -258,6 +260,81 @@ func testUploadAndDownloadParallel(t *testing.T) {
 		FailError(t, err)
 
 		// remove irods file
+		err = filesystem.RemoveFile(irodsPath, true)
+		FailError(t, err)
+	}
+}
+
+// A file of a few bytes split over more tasks than it has bytes left the
+// trailing tasks to start past its end, where seeking to their offset failed.
+// Every task now moves at least 32MB, so files short of that run in one task
+// and a file of a little over 96MB in three.
+func testUploadAndDownloadParallelSmallFiles(t *testing.T) {
+	test := GetCurrentTest()
+	server := test.GetCurrentServer()
+
+	filesystem, err := server.GetFileSystem()
+	FailError(t, err)
+	defer filesystem.Release()
+
+	homeDir, err := test.GetTestHomeDir()
+	FailError(t, err)
+
+	const taskNum = 4
+	for _, fileSize := range []int{1, 2, 3, 5, 7, 13, 96*1024*1024 + 1} {
+		filename := fmt.Sprintf("test_small_file_%d.bin", fileSize)
+		content := make([]byte, fileSize)
+		for i := range content {
+			content[i] = byte('a' + i%26)
+		}
+		localPath := t.TempDir() + "/" + filename
+		err = os.WriteFile(localPath, content, 0644)
+		FailError(t, err)
+
+		irodsPath := homeDir + "/" + filename
+		_, err = filesystem.UploadFileParallel(localPath, irodsPath, "", taskNum, false, false, nil)
+		FailError(t, err)
+
+		entry, err := filesystem.Stat(irodsPath)
+		FailError(t, err)
+		assert.Equal(t, int64(fileSize), entry.Size, "stat size should match source file size")
+
+		downloads := map[string]func(string) error{
+			"parallel": func(newLocalPath string) error {
+				_, err := filesystem.DownloadFileParallel(irodsPath, "", newLocalPath, taskNum, false, nil)
+				return err
+			},
+			"parallel resumable": func(newLocalPath string) error {
+				_, err := filesystem.DownloadFileParallelResumable(irodsPath, "", newLocalPath, taskNum, false, nil)
+				return err
+			},
+			"parallel with callback": func(newLocalPath string) error {
+				f, err := os.Create(newLocalPath)
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+
+				var mutex sync.Mutex
+				_, err = filesystem.DownloadFileParallelWithCallback(irodsPath, "", 1024*1024, 8, func(data []byte, offset int64) error {
+					mutex.Lock()
+					defer mutex.Unlock()
+					_, writeErr := f.WriteAt(data, offset)
+					return writeErr
+				}, taskNum, nil)
+				return err
+			},
+		}
+		for name, download := range downloads {
+			newLocalPath := t.TempDir() + "/new_" + filename
+			err = download(newLocalPath)
+			FailError(t, err)
+
+			downloaded, err := os.ReadFile(newLocalPath)
+			FailError(t, err)
+			assert.True(t, bytes.Equal(content, downloaded), "%s download of a %d byte file should match the uploaded content, got %d bytes", name, fileSize, len(downloaded))
+		}
+
 		err = filesystem.RemoveFile(irodsPath, true)
 		FailError(t, err)
 	}

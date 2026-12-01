@@ -424,6 +424,8 @@ func UploadDataObjectParallel(sess *session.IRODSSession, localPath string, irod
 	if numTasks <= 0 {
 		numTasks = util.GetNumTasksForParallelTransfer(fileLength)
 	}
+	// a small file runs in fewer tasks, each moving at least util.TransferTaskMinLength
+	numTasks = len(splitParallelTransfer(fileLength, numTasks))
 
 	if numTasks == 1 {
 		// serial upload
@@ -474,6 +476,15 @@ func UploadDataObjectParallel(sess *session.IRODSSession, localPath string, irod
 		logger.Debugf("adjust number of tasks from %d to %d", numTasks, len(transferConns))
 		numTasks = len(transferConns)
 	}
+
+	// with fewer connections than asked for, the split can come out shorter
+	// still, give back the connections no task uses
+	partitions := splitParallelTransfer(fileLength, numTasks)
+	for _, conn := range transferConns[len(partitions):] {
+		_ = sess.ReturnConnection(conn)
+	}
+	transferConns = transferConns[:len(partitions)]
+	numTasks = len(partitions)
 
 	logger.Debugf("upload data object in parallel, size(%d), threads(%d)", fileLength, numTasks)
 
@@ -596,23 +607,9 @@ func UploadDataObjectParallel(sess *session.IRODSSession, localPath string, irod
 		}
 	}
 
-	lengthPerThread := fileLength / int64(numTasks)
-	if fileLength%int64(numTasks) > 0 {
-		lengthPerThread++
-	}
-
-	offset := int64(0)
-
-	for i := 0; i < numTasks; i++ {
+	for i, partition := range partitions {
 		taskWaitGroup.Add(1)
-
-		taskLength := lengthPerThread
-		if i == numTasks-1 {
-			taskLength = fileLength - offset
-		}
-
-		go uploadTask(i, transferConns[i], offset, taskLength)
-		offset += taskLength
+		go uploadTask(i, transferConns[i], partition.offset, partition.length)
 	}
 
 	taskWaitGroup.Wait()
@@ -689,7 +686,12 @@ func UploadDataObjectParallelWithConnections(conns []*connection.IRODSConnection
 
 	controlConn := conns[0]
 	transferConns := conns[1:]
-	numTasks := len(transferConns)
+
+	// a small file runs in fewer tasks than there are connections, each moving
+	// at least util.TransferTaskMinLength
+	partitions := splitParallelTransfer(fileLength, len(transferConns))
+	transferConns = transferConns[:len(partitions)]
+	numTasks := len(partitions)
 
 	logger.Debugf("upload data object in parallel, size(%d), threads(%d)", fileLength, numTasks)
 
@@ -798,23 +800,9 @@ func UploadDataObjectParallelWithConnections(conns []*connection.IRODSConnection
 		}
 	}
 
-	lengthPerThread := fileLength / int64(numTasks)
-	if fileLength%int64(numTasks) > 0 {
-		lengthPerThread++
-	}
-
-	offset := int64(0)
-
-	for i := 0; i < numTasks; i++ {
+	for i, partition := range partitions {
 		taskWaitGroup.Add(1)
-
-		taskLength := lengthPerThread
-		if i == numTasks-1 {
-			taskLength = fileLength - offset
-		}
-
-		go uploadTask(i, transferConns[i], offset, taskLength)
-		offset += taskLength
+		go uploadTask(i, transferConns[i], partition.offset, partition.length)
 	}
 
 	taskWaitGroup.Wait()
@@ -1038,6 +1026,8 @@ func DownloadDataObjectParallel(sess *session.IRODSSession, dataObject *types.IR
 	if numTasks <= 0 {
 		numTasks = util.GetNumTasksForParallelTransfer(dataObject.Size)
 	}
+	// a small file runs in fewer tasks, each moving at least util.TransferTaskMinLength
+	numTasks = len(splitParallelTransfer(dataObject.Size, numTasks))
 
 	// acquire all transferConns
 	// numTasks transfer transferConns
@@ -1065,6 +1055,15 @@ func DownloadDataObjectParallel(sess *session.IRODSSession, dataObject *types.IR
 		logger.Debugf("adjust number of tasks from %d to %d", numTasks, len(transferConns))
 		numTasks = len(transferConns)
 	}
+
+	// with fewer connections than asked for, the split can come out shorter
+	// still, give back the connections no task uses
+	partitions := splitParallelTransfer(dataObject.Size, numTasks)
+	for _, conn := range transferConns[len(partitions):] {
+		_ = sess.ReturnConnection(conn)
+	}
+	transferConns = transferConns[:len(partitions)]
+	numTasks = len(partitions)
 
 	logger.Debugf("downloading data object in parallel %s, size(%d), threads(%d)", dataObject.Path, dataObject.Size, numTasks)
 
@@ -1265,23 +1264,9 @@ func DownloadDataObjectParallel(sess *session.IRODSSession, dataObject *types.IR
 		}
 	}
 
-	lengthPerThread := dataObject.Size / int64(numTasks)
-	if dataObject.Size%int64(numTasks) > 0 {
-		lengthPerThread++
-	}
-
-	offset := int64(0)
-
-	for i := 0; i < numTasks; i++ {
+	for i, partition := range partitions {
 		taskWaitGroup.Add(1)
-
-		taskLength := lengthPerThread
-		if i == numTasks-1 {
-			taskLength = dataObject.Size - offset
-		}
-
-		go downloadTask(i, transferConns[i], offset, taskLength)
-		offset += taskLength
+		go downloadTask(i, transferConns[i], partition.offset, partition.length)
 	}
 
 	taskWaitGroup.Wait()
@@ -1332,8 +1317,11 @@ func DownloadDataObjectParallelWithConnections(conns []*connection.IRODSConnecti
 		return nil
 	}
 
-	transferConns := conns[:]
-	numTasks := len(transferConns)
+	// a small file runs in fewer tasks than there are connections, each moving
+	// at least util.TransferTaskMinLength
+	partitions := splitParallelTransfer(dataObject.Size, len(conns))
+	transferConns := conns[:len(partitions)]
+	numTasks := len(partitions)
 
 	logger.Debugf("downloading data object in parallel, size(%d), threads(%d)", dataObject.Size, numTasks)
 
@@ -1524,23 +1512,9 @@ func DownloadDataObjectParallelWithConnections(conns []*connection.IRODSConnecti
 		}
 	}
 
-	lengthPerThread := dataObject.Size / int64(numTasks)
-	if dataObject.Size%int64(numTasks) > 0 {
-		lengthPerThread++
-	}
-
-	offset := int64(0)
-
-	for i := 0; i < numTasks; i++ {
+	for i, partition := range partitions {
 		taskWaitGroup.Add(1)
-
-		taskLength := lengthPerThread
-		if i == numTasks-1 {
-			taskLength = dataObject.Size - offset
-		}
-
-		go downloadTask(i, transferConns[i], offset, taskLength)
-		offset += taskLength
+		go downloadTask(i, transferConns[i], partition.offset, partition.length)
 	}
 
 	taskWaitGroup.Wait()
@@ -1639,7 +1613,10 @@ func DownloadDataObjectBlocksParallelWithCallback(sess *session.IRODSSession, da
 		numTasks = util.GetNumTasksForParallelTransfer(dataObject.Size)
 	}
 
-	// a task gets at least one block
+	// a task gets at least one block, and at least util.TransferTaskMinLength
+	if maxTasks := util.GetMaxNumTasksForParallelTransfer(dataObject.Size - startBlock*int64(blockSize)); numTasks > maxTasks {
+		numTasks = maxTasks
+	}
 	if int64(numTasks) > blocksToDownload {
 		numTasks = int(blocksToDownload)
 	}
@@ -1924,8 +1901,19 @@ func DownloadDataObjectParallelWithCallbackWithConnections(conns []*connection.I
 		return nil
 	}
 
-	transferConns := conns[:]
-	numTasks := len(transferConns)
+	// a task gets at least one block, and at least util.TransferTaskMinLength
+	numTasks := len(conns)
+	if maxTasks := util.GetMaxNumTasksForParallelTransfer(dataObject.Size); numTasks > maxTasks {
+		numTasks = maxTasks
+	}
+	totalBlocks := dataObject.Size / int64(blockSize)
+	if dataObject.Size%int64(blockSize) > 0 {
+		totalBlocks++
+	}
+	if int64(numTasks) > totalBlocks {
+		numTasks = int(totalBlocks)
+	}
+	transferConns := conns[:numTasks]
 
 	logger.Debugf("downloading data object in parallel with callback, size(%d), threads(%d)", dataObject.Size, numTasks)
 
@@ -2105,10 +2093,6 @@ func DownloadDataObjectParallelWithCallbackWithConnections(conns []*connection.I
 		}
 	}
 
-	totalBlocks := dataObject.Size / int64(blockSize)
-	if dataObject.Size%int64(blockSize) > 0 {
-		totalBlocks++
-	}
 	blocksPerThread := totalBlocks / int64(numTasks)
 
 	offset := int64(0)
@@ -2171,6 +2155,8 @@ func DownloadDataObjectParallelResumable(sess *session.IRODSSession, dataObject 
 	if numTasks <= 0 {
 		numTasks = util.GetNumTasksForParallelTransfer(dataObject.Size)
 	}
+	// a small file runs in fewer tasks, each moving at least util.TransferTaskMinLength
+	numTasks = len(splitParallelTransfer(dataObject.Size, numTasks))
 
 	// acquire all transferConns
 	// numTasks transfer transferConns
@@ -2195,6 +2181,15 @@ func DownloadDataObjectParallelResumable(sess *session.IRODSSession, dataObject 
 		logger.Debugf("adjust number of tasks from %d to %d", numTasks, len(transferConns))
 		numTasks = len(transferConns)
 	}
+
+	// with fewer connections than asked for, the split can come out shorter
+	// still, give back the connections no task uses
+	partitions := splitParallelTransfer(dataObject.Size, numTasks)
+	for _, conn := range transferConns[len(partitions):] {
+		_ = sess.ReturnConnection(conn)
+	}
+	transferConns = transferConns[:len(partitions)]
+	numTasks = len(partitions)
 
 	// create transfer status
 	transferStatusLocal, err := GetOrNewDataObjectTransferStatusLocal(localPath, dataObject.Size, numTasks)
@@ -2428,23 +2423,9 @@ func DownloadDataObjectParallelResumable(sess *session.IRODSSession, dataObject 
 		}
 	}
 
-	lengthPerThread := dataObject.Size / int64(numTasks)
-	if dataObject.Size%int64(numTasks) > 0 {
-		lengthPerThread++
-	}
-
-	offset := int64(0)
-
-	for i := 0; i < numTasks; i++ {
+	for i, partition := range partitions {
 		taskWaitGroup.Add(1)
-
-		taskLength := lengthPerThread
-		if i == numTasks-1 {
-			taskLength = dataObject.Size - offset
-		}
-
-		go downloadTask(i, transferConns[i], offset, taskLength)
-		offset += taskLength
+		go downloadTask(i, transferConns[i], partition.offset, partition.length)
 	}
 
 	taskWaitGroup.Wait()
@@ -2507,8 +2488,11 @@ func DownloadDataObjectParallelResumableWithConnections(conns []*connection.IROD
 		return nil
 	}
 
-	transferConns := conns[:]
-	numTasks := len(transferConns)
+	// a small file runs in fewer tasks than there are connections, each moving
+	// at least util.TransferTaskMinLength
+	partitions := splitParallelTransfer(dataObject.Size, len(conns))
+	transferConns := conns[:len(partitions)]
+	numTasks := len(partitions)
 
 	// create transfer status
 	transferStatusLocal, err := GetOrNewDataObjectTransferStatusLocal(localPath, dataObject.Size, numTasks)
@@ -2738,23 +2722,9 @@ func DownloadDataObjectParallelResumableWithConnections(conns []*connection.IROD
 		}
 	}
 
-	lengthPerThread := dataObject.Size / int64(numTasks)
-	if dataObject.Size%int64(numTasks) > 0 {
-		lengthPerThread++
-	}
-
-	offset := int64(0)
-
-	for i := 0; i < numTasks; i++ {
+	for i, partition := range partitions {
 		taskWaitGroup.Add(1)
-
-		taskLength := lengthPerThread
-		if i == numTasks-1 {
-			taskLength = dataObject.Size - offset
-		}
-
-		go downloadTask(i, transferConns[i], offset, taskLength)
-		offset += taskLength
+		go downloadTask(i, transferConns[i], partition.offset, partition.length)
 	}
 
 	taskWaitGroup.Wait()
